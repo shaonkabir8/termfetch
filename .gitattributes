@@ -1,0 +1,10 @@
+# Force LF on all text files so the bash script is never corrupted on Windows
+* text=auto eol=lf
+
+# Mark the main script as Shell for GitHub language stats
+termfetch linguist-language=Shell
+
+# Prevent these from skewing language percentages
+*.md     linguist-documentation=true
+*.json   linguist-generated=false
+install.sh linguist-language=Shell
