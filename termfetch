@@ -1,0 +1,1241 @@
+#!/usr/bin/env bash
+# ──────────────────────────────────────────────────────────────
+#  termfetch — a fast, dependency-free system info tool for Termux
+#  License: MIT
+# ──────────────────────────────────────────────────────────────
+
+VERSION="1.0.0"
+REPO="shaonkabir8/termfetch"
+BRANCH="main"
+
+# Logos use Unicode; make sure bash measures them in characters, not bytes
+case "${LC_ALL:-${LC_CTYPE:-$LANG}}" in
+  *UTF-8*|*utf-8*|*UTF8*|*utf8*) ;;
+  *) export LC_ALL=C.UTF-8 ;;
+esac
+
+LOGO_LIST="android termux arch ubuntu debian kali alpine fedora tux"
+ALL_MODULES="device os kernel uptime packages shell terminal cpu temp load procs memory swap storage battery wifi ip pubip dev locale date"
+DEFAULT_MODULES="device os kernel uptime packages shell terminal cpu memory swap storage battery ip"
+SLOW_MODULES="packages battery wifi pubip dev temp"
+THEME_LIST="green cyan magenta yellow red blue white orange pink purple (or 0-255)"
+PRESET_LIST="dracula nord gruvbox catppuccin solarized cyberpunk sunset ocean matrix"
+
+# ── defaults (overridden by config file, then by flags) ───────
+SHOW_LOGO=1
+USE_COLOR=1
+FORCE_COLOR=0
+THEME=""
+LOGO_NAME="auto"
+LOGO_FILE=""
+MODULES="$DEFAULT_MODULES"
+HIDE=""
+RAINBOW=0
+ONELINE=0
+JSON=0
+ENVOUT=0
+WATCH=0
+PALETTE=1
+BAR_STYLE="blocks"
+LAYOUT="auto"
+TIMING=0
+GRADIENT=""
+GRAD_DIR="v"
+TRUECOLOR="auto"
+USE_CACHE=1
+PARALLEL=1
+USE_PLUGINS=1
+CHECK=0
+NOTIFY=0
+WARN_MEM=90
+WARN_STORAGE=90
+WARN_BATTERY=15
+WARN_TEMP=45
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/termfetch"
+CONFIG_FILE="$CONFIG_DIR/config"
+PLUGIN_DIR="$CONFIG_DIR/modules"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/termfetch"
+TMPD=""
+G_SET=""
+TC=0
+HIST_MEM=()
+SPARK=(▁ ▂ ▃ ▄ ▅ ▆ ▇ █)
+
+# ── small helpers ─────────────────────────────────────────────
+has() { command -v "$1" >/dev/null 2>&1; }
+tmo() { if has timeout; then timeout 3 "$@"; else "$@"; fi; }
+die() { echo "termfetch: $*" >&2; exit 1; }
+
+PROPS=""
+load_props() { has getprop && PROPS="$(getprop 2>/dev/null)"; }
+getp() { # getp key  → sets PV
+  PV=""
+  local re="\[$1\]: \[([^]]*)\]"
+  [[ $PROPS =~ $re ]] && PV="${BASH_REMATCH[1]}"
+  return 0
+}
+ver() { local re='[0-9]+(\.[0-9]+)+'; [[ $1 =~ $re ]] && printf '%s' "${BASH_REMATCH[0]}"; }
+
+fresh() { # fresh FILE TTL_SECONDS → 0 if the file is younger than TTL
+  local f="$1" ttl="$2" now mt
+  [ -r "$f" ] || return 1
+  now="${EPOCHSECONDS:-$(date +%s)}"
+  mt="$(stat -c %Y "$f" 2>/dev/null)"
+  [[ $mt =~ ^[0-9]+$ ]] || return 1
+  [ $(( now - mt )) -lt "$ttl" ]
+}
+
+cleanup() {
+  [ -n "$TMPD" ] && rm -rf "$TMPD"
+  [ "$WATCH" -gt 0 ] && printf '\e[?25h'
+  return 0
+}
+
+usage() {
+  cat <<EOF
+termfetch $VERSION — system info for Termux
+
+Usage: termfetch [options]
+
+Look
+  -l, --logo NAME       auto | $LOGO_LIST
+      --logo-file FILE  Use your own ASCII art file as the logo
+      --list-logos      List built-in logos
+  -t, --theme NAME      $THEME_LIST
+      --preset NAME     Truecolor gradient preset: $PRESET_LIST
+      --gradient SPEC   Preset name, or custom "#rrggbb:#rrggbb"
+      --gradient-dir D  v (vertical) | h (horizontal) | d (diagonal)
+      --truecolor MODE  auto | true | false  (false = 256-color fallback)
+  -r, --rainbow         Rainbow-colored logo
+  -n, --no-logo         Hide the logo
+  -p, --plain           No colors (pipes/screenshots)
+  -c, --force-color     Keep colors even when piped (for less -R)
+      --no-palette      Hide the color palette
+      --bar-style STYLE blocks | dots | ascii
+      --layout MODE     auto | side | stack   (auto adapts to narrow screens)
+
+Content
+  -m, --modules LIST    Comma list of modules, or "all"
+      --add LIST        Add modules to the current list
+      --hide LIST       Hide modules
+      --list-modules    List available modules (including plugins)
+      --public-ip       Add public IP lookup (makes a network request)
+
+Output
+      --json            Machine-readable JSON
+      --env             Shell assignments:  eval "\$(termfetch --env)"
+      --oneline         Compact single-line summary
+  -w, --watch SECS      Live view with memory sparkline (press q to quit)
+      --time            Show how long rendering took
+
+Monitoring
+      --check           Exit 1 and print warnings if memory/storage/battery/temp are unhealthy
+      --warn LIST       Thresholds, e.g. mem=85,storage=90,battery=20,temp=42
+      --notify          With --check: send a Termux notification on warnings
+
+Performance
+      --no-cache        Don't use cached results for slow modules
+      --clear-cache     Delete cached results
+      --no-parallel     Run modules one after another
+
+Extending
+      --init-plugin N   Create a plugin skeleton for module N
+      --no-plugins      Don't load plugins from $PLUGIN_DIR
+
+Tools
+      --init-config     Create a config file at $CONFIG_FILE
+      --doctor          Check optional dependencies and capabilities
+      --completion SH   Print shell completion (bash | zsh)
+      --update          Update termfetch from GitHub
+  -h, --help            Show this help
+  -v, --version         Show version
+EOF
+}
+
+# ── config file (parsed, never sourced) ───────────────────────
+load_config() {
+  [ -r "$CONFIG_FILE" ] || return 0
+  local k v
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    k="${k//[[:space:]]/}"
+    case "$k" in ''|\#*) continue ;; esac
+    v="${v%%#*}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    v="${v%\"}"; v="${v#\"}"
+    case "$k" in
+      logo)         [ -n "$v" ] && LOGO_NAME="$v" ;;
+      theme)        THEME="$v" ;;
+      preset|gradient) GRADIENT="$v" ;;
+      gradient_dir) [ -n "$v" ] && GRAD_DIR="$v" ;;
+      truecolor)    [ -n "$v" ] && TRUECOLOR="$v" ;;
+      modules)      [ -n "$v" ] && MODULES="${v//,/ }" ;;
+      hide)         HIDE="${v//,/ }" ;;
+      bar_style)    [ -n "$v" ] && BAR_STYLE="$v" ;;
+      layout)       [ -n "$v" ] && LAYOUT="$v" ;;
+      rainbow)      [ "$v" = true ] && RAINBOW=1 ;;
+      palette)      [ "$v" = false ] && PALETTE=0 ;;
+      public_ip)    [ "$v" = true ] && MODULES+=" pubip" ;;
+      cache)        [ "$v" = false ] && USE_CACHE=0 ;;
+      parallel)     [ "$v" = false ] && PARALLEL=0 ;;
+      plugins)      [ "$v" = false ] && USE_PLUGINS=0 ;;
+      warn_mem)     [[ $v =~ ^[0-9]+$ ]] && WARN_MEM="$v" ;;
+      warn_storage) [[ $v =~ ^[0-9]+$ ]] && WARN_STORAGE="$v" ;;
+      warn_battery) [[ $v =~ ^[0-9]+$ ]] && WARN_BATTERY="$v" ;;
+      warn_temp)    [[ $v =~ ^[0-9]+$ ]] && WARN_TEMP="$v" ;;
+    esac
+  done < "$CONFIG_FILE"
+}
+
+init_config() {
+  if [ -e "$CONFIG_FILE" ]; then
+    echo "Config already exists: $CONFIG_FILE"
+    exit 0
+  fi
+  mkdir -p "$CONFIG_DIR" || die "cannot create config dir"
+  cat > "$CONFIG_FILE" <<EOF
+# termfetch config — key = value (command-line flags override these)
+logo = auto            # auto | $LOGO_LIST
+theme =                # green | cyan | magenta | yellow | red | blue | white | orange | pink | purple | 0-255
+preset =               # $PRESET_LIST, or "#rrggbb:#rrggbb"
+gradient_dir = v       # v | h | d
+truecolor = auto       # auto | true | false
+modules = ${DEFAULT_MODULES// /,}
+hide =
+bar_style = blocks     # blocks | dots | ascii
+layout = auto          # auto | side | stack
+rainbow = false
+palette = true
+public_ip = false      # true adds a public IP lookup (network request)
+cache = true           # cache slow modules (packages, dev, pubip, wifi, battery)
+parallel = true        # run slow modules at the same time
+plugins = true         # load *.sh modules from $PLUGIN_DIR
+warn_mem = 90          # --check thresholds (percent / degrees C)
+warn_storage = 90
+warn_battery = 15
+warn_temp = 45
+EOF
+  echo "Created $CONFIG_FILE"
+  echo "All modules: ${ALL_MODULES// /,}"
+  exit 0
+}
+
+# ── plugins ───────────────────────────────────────────────────
+load_plugins() {
+  local f n
+  [ "$USE_PLUGINS" = 1 ] && [ -d "$PLUGIN_DIR" ] || return 0
+  for f in "$PLUGIN_DIR"/*.sh; do
+    [ -r "$f" ] || continue
+    n="$(basename "$f" .sh)"
+    [[ $n =~ ^[a-z][a-z0-9_]*$ ]] || continue
+    case " $ALL_MODULES " in *" $n "*) continue ;; esac
+    # shellcheck disable=SC1090
+    . "$f" 2>/dev/null
+    declare -F "mod_$n" >/dev/null && ALL_MODULES+=" $n"
+  done
+  return 0
+}
+
+init_plugin() {
+  local n="$1" f
+  [[ $n =~ ^[a-z][a-z0-9_]*$ ]] || die "plugin name must be lowercase letters, digits or _ (start with a letter)"
+  case " $ALL_MODULES " in *" $n "*) die "'$n' is already a module name" ;; esac
+  f="$PLUGIN_DIR/$n.sh"
+  [ -e "$f" ] && die "$f already exists"
+  mkdir -p "$PLUGIN_DIR" || die "cannot create $PLUGIN_DIR"
+  cat > "$f" <<EOF
+# termfetch plugin: $n
+# Enable it with:  termfetch --add $n      (or add it to modules= in the config)
+LBL_$n="$n"            # label shown next to the value
+
+mod_$n() {
+  RET="hello from $n"      # the text to show (leave empty to hide the line)
+  # PCT=42                 # optional 0-100: draws a health-colored bar
+  # CL=good                # optional: good | warn | bad  (colors the text)
+}
+EOF
+  echo "Created $f"
+  echo "Try it: termfetch --add $n"
+  exit 0
+}
+
+# ── tools: doctor, completion, update ─────────────────────────
+doctor() {
+  echo "termfetch $VERSION doctor"
+  local c n
+  chk() { if has "$1"; then echo "  ok   $1"; else echo "  --   $1  ($2)"; fi; }
+  chk getprop "Android properties; normal on real Termux"
+  chk jq "pkg install jq"
+  chk termux-battery-status "pkg install termux-api + install the Termux:API app"
+  chk termux-wifi-connectioninfo "pkg install termux-api (needed for the wifi module)"
+  chk termux-notification "pkg install termux-api (needed for --check --notify)"
+  chk curl "pkg install curl (needed for pubip and --update)"
+  if [ -d "$HOME/storage" ]; then echo "  ok   storage access"; else echo "  --   storage access  (run termux-setup-storage)"; fi
+  if [ -r "$CONFIG_FILE" ]; then echo "  ok   config: $CONFIG_FILE"; else echo "  --   config  (run termfetch --init-config)"; fi
+  n=0; for c in "$PLUGIN_DIR"/*.sh; do [ -r "$c" ] && n=$((n + 1)); done
+  echo "  info plugins: $n in $PLUGIN_DIR"
+  detect_truecolor
+  if [ "$TC" = 1 ]; then echo "  ok   truecolor gradients"; else echo "  --   truecolor not detected (256-color fallback; force with --truecolor true)"; fi
+  c="$(tput cols 2>/dev/null)"; echo "  info terminal width: ${c:-unknown}"
+  echo "  info bash ${BASH_VERSION%%(*}, locale ${LC_ALL:-${LANG:-unset}}"
+  echo "  info cache: $CACHE_DIR"
+  exit 0
+}
+
+print_completion() {
+  case "$1" in
+    bash|zsh) ;;
+    *) die "completion: choose bash or zsh" ;;
+  esac
+  if [ "$1" = zsh ]; then
+    echo 'autoload -Uz compinit && compinit'
+    echo 'autoload -U +X bashcompinit && bashcompinit'
+  fi
+  cat <<'EOF'
+_termfetch() {
+  local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}"
+  local opts="-l --logo --logo-file --list-logos -t --theme --preset --gradient --gradient-dir --truecolor -r --rainbow -n --no-logo -p --plain -c --force-color --no-palette --bar-style --layout -m --modules --add --hide --list-modules --public-ip --json --env --oneline -w --watch --time --check --warn --notify --no-cache --clear-cache --no-parallel --init-plugin --no-plugins --init-config --doctor --completion --update -h --help -v --version"
+  case "$prev" in
+    -l|--logo) COMPREPLY=( $(compgen -W "auto $(termfetch --list-logos)" -- "$cur") ); return ;;
+    -t|--theme) COMPREPLY=( $(compgen -W "green cyan magenta yellow red blue white orange pink purple" -- "$cur") ); return ;;
+    --preset|--gradient) COMPREPLY=( $(compgen -W "dracula nord gruvbox catppuccin solarized cyberpunk sunset ocean matrix" -- "$cur") ); return ;;
+    --gradient-dir) COMPREPLY=( $(compgen -W "v h d" -- "$cur") ); return ;;
+    --truecolor) COMPREPLY=( $(compgen -W "auto true false" -- "$cur") ); return ;;
+    -m|--modules|--add|--hide) COMPREPLY=( $(compgen -W "all $(termfetch --list-modules)" -- "$cur") ); return ;;
+    --bar-style) COMPREPLY=( $(compgen -W "blocks dots ascii" -- "$cur") ); return ;;
+    --layout) COMPREPLY=( $(compgen -W "auto side stack" -- "$cur") ); return ;;
+    --completion) COMPREPLY=( $(compgen -W "bash zsh" -- "$cur") ); return ;;
+    --logo-file) COMPREPLY=( $(compgen -f -- "$cur") ); return ;;
+  esac
+  COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
+}
+complete -F _termfetch termfetch
+EOF
+  exit 0
+}
+
+self_update() {
+  has curl || die "update needs curl (pkg install curl)"
+  local url="https://raw.githubusercontent.com/$REPO/$BRANCH/termfetch" tmp self new
+  tmp="$(mktemp)" || die "mktemp failed"
+  curl -fsSL "$url" -o "$tmp" || { rm -f "$tmp"; die "download failed ($url)"; }
+  head -1 "$tmp" | grep -q '^#!.*bash' && bash -n "$tmp" 2>/dev/null \
+    || { rm -f "$tmp"; die "downloaded file looks invalid, not installing"; }
+  new="$(grep -m1 '^VERSION=' "$tmp" | cut -d'"' -f2)"
+  if [ "$new" = "$VERSION" ]; then
+    echo "Already up to date ($VERSION)"; rm -f "$tmp"; exit 0
+  fi
+  self="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+  cp "$tmp" "$self.new" && chmod +x "$self.new" && mv -f "$self.new" "$self" \
+    || { rm -f "$tmp" "$self.new"; die "cannot write to $self"; }
+  rm -f "$tmp"
+  echo "Updated $VERSION -> $new"
+  exit 0
+}
+
+# ── argument parsing ──────────────────────────────────────────
+parse_args() {
+  local kv
+  need_val() { [ -n "$2" ] || die "option $1 needs a value"; }
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      -v|--version) echo "termfetch $VERSION"; exit 0 ;;
+      -n|--no-logo) SHOW_LOGO=0 ;;
+      -p|--plain) USE_COLOR=0 ;;
+      -c|--force-color) FORCE_COLOR=1 ;;
+      -r|--rainbow) RAINBOW=1 ;;
+      --no-palette) PALETTE=0 ;;
+      -l|--logo) need_val "$1" "$2"; LOGO_NAME="$2"; shift ;;
+      --logo-file) need_val "$1" "$2"; LOGO_FILE="$2"; shift ;;
+      --list-logos) echo "$LOGO_LIST"; exit 0 ;;
+      -t|--theme) need_val "$1" "$2"; THEME="$2"; shift ;;
+      --preset|--gradient) need_val "$1" "$2"; GRADIENT="$2"; shift ;;
+      --gradient-dir) need_val "$1" "$2"; GRAD_DIR="$2"; shift ;;
+      --truecolor) need_val "$1" "$2"; TRUECOLOR="$2"; shift ;;
+      --bar-style) need_val "$1" "$2"; BAR_STYLE="$2"; shift ;;
+      --layout) need_val "$1" "$2"; LAYOUT="$2"; shift ;;
+      -m|--modules)
+        need_val "$1" "$2"
+        if [ "$2" = all ]; then MODULES="$ALL_MODULES"; else MODULES="${2//,/ }"; fi
+        shift ;;
+      --add) need_val "$1" "$2"; MODULES+=" ${2//,/ }"; shift ;;
+      --hide) need_val "$1" "$2"; HIDE+=" ${2//,/ }"; shift ;;
+      --list-modules) echo "$ALL_MODULES"; exit 0 ;;
+      --public-ip) MODULES+=" pubip" ;;
+      --json) JSON=1 ;;
+      --env) ENVOUT=1 ;;
+      --oneline) ONELINE=1 ;;
+      -w|--watch)
+        need_val "$1" "$2"
+        [[ $2 =~ ^[0-9]+$ ]] && [ "$2" -ge 1 ] || die "--watch needs whole seconds (>= 1)"
+        WATCH="$2"; shift ;;
+      --time) TIMING=1 ;;
+      --check) CHECK=1 ;;
+      --notify) NOTIFY=1 ;;
+      --warn)
+        need_val "$1" "$2"
+        for kv in ${2//,/ }; do
+          [[ ${kv#*=} =~ ^[0-9]+$ ]] || die "--warn expects key=number (mem, storage, battery, temp)"
+          case "${kv%%=*}" in
+            mem) WARN_MEM="${kv#*=}" ;; storage) WARN_STORAGE="${kv#*=}" ;;
+            battery) WARN_BATTERY="${kv#*=}" ;; temp) WARN_TEMP="${kv#*=}" ;;
+            *) die "--warn: unknown key '${kv%%=*}'" ;;
+          esac
+        done
+        shift ;;
+      --no-cache) USE_CACHE=0 ;;
+      --clear-cache) rm -rf "$CACHE_DIR"; echo "Cache cleared"; exit 0 ;;
+      --no-parallel) PARALLEL=0 ;;
+      --no-plugins) USE_PLUGINS=0 ;;
+      --init-plugin) need_val "$1" "$2"; init_plugin "$2" ;;
+      --init-config) init_config ;;
+      --doctor) doctor ;;
+      --completion) need_val "$1" "$2"; print_completion "$2" ;;
+      --update) self_update ;;
+      *) echo "termfetch: unknown option: $1" >&2; usage >&2; exit 1 ;;
+    esac
+    shift
+  done
+}
+
+validate() {
+  local m
+  for m in $MODULES $HIDE; do
+    case " $ALL_MODULES " in *" $m "*) ;; *) die "unknown module '$m' (see --list-modules)" ;; esac
+  done
+  case "$BAR_STYLE" in blocks|dots|ascii) ;; *) die "bar style must be blocks, dots or ascii" ;; esac
+  case "$LAYOUT" in auto|side|stack) ;; *) die "layout must be auto, side or stack" ;; esac
+  case "$GRAD_DIR" in v|h|d) ;; *) die "gradient direction must be v, h or d" ;; esac
+  case "$TRUECOLOR" in auto|true|false) ;; *) die "truecolor must be auto, true or false" ;; esac
+}
+
+# ── colors ────────────────────────────────────────────────────
+theme_code() {
+  case "$1" in
+    green) echo 32 ;; cyan) echo 36 ;; magenta) echo 35 ;; yellow) echo 33 ;;
+    red) echo 31 ;; blue) echo 34 ;; white) echo 37 ;;
+    orange) echo "38;5;208" ;; pink) echo "38;5;213" ;; purple) echo "38;5;141" ;;
+    [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) [ "$1" -le 255 ] && echo "38;5;$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+detect_truecolor() {
+  case "$TRUECOLOR" in
+    true) TC=1 ;;
+    false) TC=0 ;;
+    *)
+      if [[ $COLORTERM == *truecolor* || $COLORTERM == *24bit* || $TERM == *direct* || -n $TERMUX_VERSION ]]; then
+        TC=1
+      else
+        TC=0
+      fi ;;
+  esac
+}
+
+setup_colors() {
+  [ -n "$NO_COLOR" ] && USE_COLOR=0
+  if [ "$FORCE_COLOR" = 1 ]; then USE_COLOR=1; elif [ ! -t 1 ]; then USE_COLOR=0; fi
+  [ "$JSON" = 1 ] || [ "$ENVOUT" = 1 ] && USE_COLOR=0
+  if [ "$USE_COLOR" = 1 ]; then
+    B=$'\e[1m'; D=$'\e[2m'; R=$'\e[0m'
+    GR=$'\e[32m'; YE=$'\e[33m'; RD=$'\e[31m'
+  else
+    B=""; D=""; R=""; GR=""; YE=""; RD=""
+  fi
+  C=""
+  detect_truecolor
+}
+
+rgb_esc() { # r g b → RGBESC (truecolor, or nearest 256-color)
+  if [ "$TC" = 1 ]; then
+    RGBESC=$'\e[38;2;'"$1;$2;$3"'m'
+  else
+    RGBESC=$'\e[38;5;'"$(( 16 + 36 * (($1 * 5 + 127) / 255) + 6 * (($2 * 5 + 127) / 255) + (($3 * 5 + 127) / 255) ))"'m'
+  fi
+}
+
+grad_at() { # t in 0..100 → RGBESC
+  local t=$1
+  rgb_esc $(( G1R + (G2R - G1R) * t / 100 )) \
+          $(( G1G + (G2G - G1G) * t / 100 )) \
+          $(( G1B + (G2B - G1B) * t / 100 ))
+}
+
+set_gradient() {
+  local spec="$1" a b g
+  case "$spec" in
+    dracula)    g="189 147 249 255 121 198" ;;
+    nord)       g="136 192 208 163 190 140" ;;
+    gruvbox)    g="250 189 47 254 128 25" ;;
+    catppuccin) g="203 166 247 137 180 250" ;;
+    solarized)  g="38 139 210 133 153 0" ;;
+    cyberpunk)  g="255 0 200 0 240 255" ;;
+    sunset)     g="255 94 98 255 195 113" ;;
+    ocean)      g="0 255 200 0 120 255" ;;
+    matrix)     g="0 255 65 0 143 17" ;;
+    \#*:\#*)
+      a="${spec%%:*}"; b="${spec##*:}"
+      [[ $a =~ ^#[0-9a-fA-F]{6}$ && $b =~ ^#[0-9a-fA-F]{6}$ ]] || die "custom gradient must look like #ff0000:#0000ff"
+      g="$((16#${a:1:2})) $((16#${a:3:2})) $((16#${a:5:2})) $((16#${b:1:2})) $((16#${b:3:2})) $((16#${b:5:2}))" ;;
+    *) die "unknown preset '$spec' (try: $PRESET_LIST, or #rrggbb:#rrggbb)" ;;
+  esac
+  read -r G1R G1G G1B G2R G2G G2B <<<"$g"
+  G_SET=1
+}
+
+set_accent() {
+  [ "$USE_COLOR" = 1 ] || return 0
+  local code=""
+  if [ -n "$THEME" ]; then
+    code="$(theme_code "$THEME")" || die "unknown theme '$THEME' (try: $THEME_LIST)"
+    C=$'\e['"${code}"'m'
+  elif [ -n "$G_SET" ]; then
+    grad_at 0; C="$RGBESC"
+  elif [ -n "$LOGO_COLOR" ]; then
+    C=$'\e['"${LOGO_COLOR}"'m'
+  else
+    C=$'\e[32m'
+  fi
+}
+
+RB=(196 202 208 214 220 190 118 46 48 51 33 63 129 201)
+
+colorize_logo_line() { # idx count line → LOUT (colored, no padding)
+  local i=$1 n=$2 l=$3 w=${#3} x ch t out="" span total
+  LOUT=""
+  [ "$i" -ge "$n" ] && return
+  if [ "$USE_COLOR" != 1 ]; then LOUT="$l"; return; fi
+  if [ -n "$G_SET" ]; then
+    if [ "$GRAD_DIR" = v ]; then
+      t=$(( n > 1 ? i * 100 / (n - 1) : 0 ))
+      grad_at "$t"; LOUT="${RGBESC}${l}${R}"
+    else
+      span=$(( LOGO_W > 1 ? LOGO_W - 1 : 1 ))
+      total=$span
+      [ "$GRAD_DIR" = d ] && total=$(( span + 2 * (n - 1) ))
+      for ((x = 0; x < w; x++)); do
+        ch="${l:x:1}"
+        if [ "$ch" = " " ]; then out+=" "; continue; fi
+        if [ "$GRAD_DIR" = d ]; then t=$(( (x + 2 * i) * 100 / total )); else t=$(( x * 100 / total )); fi
+        grad_at "$t"; out+="${RGBESC}${ch}"
+      done
+      LOUT="${out}${R}"
+    fi
+  elif [ "$RAINBOW" = 1 ]; then
+    t=$(( i * ${#RB[@]} / n ))
+    LOUT=$'\e[38;5;'"${RB[t]}"'m'"${l}${R}"
+  else
+    LOUT="${C}${l}${R}"
+  fi
+}
+
+make_bar() { # make_bar pct width → BARSTR (colored by health)
+  local p=$1 w=${2:-8} f i fc ec out="" col
+  [ "$p" -gt 100 ] && p=100
+  [ "$p" -lt 0 ] && p=0
+  case "$BAR_STYLE" in dots) fc="●"; ec="○" ;; ascii) fc="#"; ec="-" ;; *) fc="█"; ec="░" ;; esac
+  f=$(( p * w / 100 ))
+  for ((i = 0; i < w; i++)); do
+    if [ $i -lt $f ]; then out+="$fc"; else out+="$ec"; fi
+  done
+  [ "$BAR_STYLE" = ascii ] && out="[$out]"
+  if [ "$p" -ge 90 ]; then col="$RD"; elif [ "$p" -ge 75 ]; then col="$YE"; else col="$GR"; fi
+  BARSTR="${col}${out}${R}"
+}
+
+spark_str() { # from HIST_MEM → SPARKSTR
+  local v idx
+  SPARKSTR=""
+  for v in "${HIST_MEM[@]}"; do
+    idx=$(( v * 8 / 101 ))
+    SPARKSTR+="${SPARK[idx]}"
+  done
+}
+
+# ── logos ─────────────────────────────────────────────────────
+# Each logo sets LOGO (array of lines) and LOGO_COLOR (ANSI color code).
+# Add your own by writing a logo_<name> function and adding it to LOGO_LIST.
+
+logo_android() { LOGO_COLOR=32; LOGO=(
+'      ▄▄▄▄▄▄▄▄▄▄      '
+'    ▄██████████████▄  '
+'   ████  ██████  ████ '
+'   ██████████████████ '
+'  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀  '
+'  ████████████████████'
+'  ██  ████████████  ██'
+'  ██  ████████████  ██'
+'  ██  ████████████  ██'
+'      ████      ████  '
+'      ████      ████  '
+); }
+
+logo_termux() { LOGO_COLOR=32; LOGO=(
+' .--------------------. '
+' | >_                 | '
+' |                    | '
+' |  _____ _____ ____  | '
+' | |_   _| ____|  _ \ | '
+' |   | | |  _| | |_) || '
+' |   | | | |___|  _ < | '
+' |   |_| |_____|_| \_\| '
+' |                    | '
+' `--------------------` '
+); }
+
+logo_arch() { LOGO_COLOR=36; LOGO=(
+'        /\        '
+'       /  \       '
+'      /    \      '
+'     /      \     '
+'    /   __   \    '
+'   /   (  )   \   '
+'  /   .    .   \  '
+' /  .-        -.  \ '
+'/_-            -_\'
+); }
+
+logo_ubuntu() { LOGO_COLOR=31; LOGO=(
+'          _        '
+'      ---(_)       '
+'  _/  ---  \       '
+' (_) |     |       '
+'   \  --- _/       '
+'      ---(_)       '
+); }
+
+logo_debian() { LOGO_COLOR=31; LOGO=(
+'     .--""""--.     '
+'   .`  .--.    `.   '
+'  /   /    \     \  '
+' |   |     |      | '
+' |    \   /      |  '
+'  \    `-`      /   '
+'   `.         .`    '
+'     `-.___.-`      '
+); }
+
+logo_kali() { LOGO_COLOR=34; LOGO=(
+'  _  __     _ _  '
+' | |/ /__ _| (_) '
+' | . </ _` | | | '
+' |_|\_\__,_|_|_| '
+'                 '
+'   L I N U X     '
+); }
+
+logo_alpine() { LOGO_COLOR=34; LOGO=(
+'        /\        '
+'       /  \       '
+'      /    \  /\  '
+'     /  /\  \/  \ '
+'    /  /  \  \   \'
+'   /__/    \__\___\'
+); }
+
+logo_fedora() { LOGO_COLOR=34; LOGO=(
+'      .-----.      '
+'    .`  ___  `.    '
+'   /   |  _|   \   '
+'  |  __| |_     |  '
+'  | |__   _|    |  '
+'   \   |_|     /   '
+'    `.       .`    '
+'      `-----`      '
+); }
+
+logo_tux() { LOGO_COLOR=33; LOGO=(
+'      .--.      '
+'     |o_o |     '
+'     |:_/ |     '
+'    //   \ \    '
+'   (|     | )   '
+'  /`\_   _/`\   '
+'  \___)=(___/   '
+); }
+
+load_logo_file() {
+  [ -r "$LOGO_FILE" ] || die "cannot read logo file '$LOGO_FILE'"
+  LOGO=(); LOGO_COLOR=32
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    LOGO+=("${line%$'\r'}")
+  done < "$LOGO_FILE"
+  [ ${#LOGO[@]} -gt 0 ] || die "logo file is empty"
+}
+
+pick_logo() {
+  local name="$1" id=""
+  if [ "$name" = "auto" ]; then
+    name="android"
+    if [ -z "$PROPS" ] && [ -r /etc/os-release ]; then
+      id="$(. /etc/os-release 2>/dev/null; echo "$ID")"
+      case " $LOGO_LIST " in *" $id "*) name="$id" ;; esac
+    fi
+  fi
+  case " $LOGO_LIST " in
+    *" $name "*) "logo_$name" ;;
+    *) die "unknown logo '$name'. Available: $LOGO_LIST" ;;
+  esac
+}
+
+# ── modules: each sets RET (text), optional PCT (bar) and CL (good|warn|bad) ──
+BJSON=""; BJSON_LOADED=0
+batt_json() {
+  [ "$BJSON_LOADED" = 1 ] && return
+  BJSON_LOADED=1
+  has termux-battery-status && has jq || return
+  local f="$CACHE_DIR/battjson"
+  if [ "$USE_CACHE" = 1 ] && fresh "$f" 15; then
+    BJSON="$(<"$f")"
+    return
+  fi
+  BJSON="$(tmo termux-battery-status 2>/dev/null)"
+  if [ "$USE_CACHE" = 1 ] && [ -n "$BJSON" ]; then
+    mkdir -p "$CACHE_DIR" 2>/dev/null \
+      && printf '%s' "$BJSON" > "$f.$BASHPID" 2>/dev/null && mv -f "$f.$BASHPID" "$f"
+  fi
+  return 0
+}
+
+mod_device() {
+  local man mod
+  getp ro.product.manufacturer; man="$PV"
+  getp ro.product.model; mod="$PV"
+  RET="${man:+$man }$mod"
+  if [ -z "${RET// /}" ]; then
+    RET="$(cat /sys/devices/virtual/dmi/id/product_name 2>/dev/null)"
+    [ -z "$RET" ] && RET="$(uname -m)"
+  fi
+}
+
+mod_os() {
+  local rel sdk
+  getp ro.build.version.release; rel="$PV"
+  getp ro.build.version.sdk; sdk="$PV"
+  if [ -n "$rel" ]; then
+    RET="Android $rel${sdk:+ (API $sdk)}"
+  elif [ -r /etc/os-release ]; then
+    RET="$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-$NAME}")"
+  else
+    RET="$(uname -o 2>/dev/null || uname -s)"
+  fi
+}
+
+mod_kernel() { RET="$(uname -r)"; }
+
+mod_uptime() {
+  local secs="" d h m u
+  [ -r /proc/uptime ] && secs="$(cut -d. -f1 /proc/uptime 2>/dev/null)"
+  if [[ $secs =~ ^[0-9]+$ ]]; then
+    d=$((secs / 86400)); h=$((secs % 86400 / 3600)); m=$((secs % 3600 / 60))
+    u=""
+    [ $d -gt 0 ] && u+="${d}d "
+    [ $h -gt 0 ] && u+="${h}h "
+    RET="${u}${m}m"
+  else
+    u="$(uptime -p 2>/dev/null | sed -e 's/^up //' -e 's/ weeks\?,\?/w/' -e 's/ days\?,\?/d/' -e 's/ hours\?,\?/h/' -e 's/ minutes\?/m/')"
+    RET="$u"
+  fi
+}
+
+mod_packages() {
+  local n
+  if has dpkg-query; then
+    n="$(dpkg-query -f '.\n' -W 2>/dev/null | wc -l)"; n="${n// /}"
+    if [ -n "$PREFIX" ] && [ -d "$PREFIX/bin" ]; then RET="$n (pkg)"; else RET="$n (dpkg)"; fi
+  elif has pacman; then
+    n="$(pacman -Qq 2>/dev/null | wc -l)"; RET="${n// /} (pacman)"
+  elif has apk; then
+    n="$(apk info 2>/dev/null | wc -l)"; RET="${n// /} (apk)"
+  fi
+}
+
+mod_shell() {
+  local s v
+  s="$(basename "${SHELL:-bash}")"
+  v="${BASH_VERSION%%(*}"
+  [ "$s" = "bash" ] && [ -n "$v" ] && s="bash $v"
+  RET="$s"
+}
+
+mod_terminal() {
+  if [ -n "$TERMUX_VERSION" ]; then RET="Termux $TERMUX_VERSION"
+  elif [ -n "$TERM_PROGRAM" ]; then RET="$TERM_PROGRAM"
+  else RET="${TERM:-unknown}"; fi
+}
+
+mod_cpu() {
+  local c="" n
+  [ -r /proc/cpuinfo ] && c="$(grep -m1 -E '^(Hardware|model name)' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')"
+  if [ -z "$c" ]; then getp ro.soc.model; c="$PV"; fi
+  if [ -z "$c" ]; then getp ro.board.platform; c="$PV"; fi
+  [ -z "$c" ] && c="$(uname -m)"
+  n="$(nproc 2>/dev/null)"
+  RET="$c${n:+ ($n)}"
+}
+
+mod_temp() {
+  local z t c=""
+  for z in /sys/class/thermal/thermal_zone*/temp; do
+    [ -r "$z" ] || continue
+    read -r t 2>/dev/null < "$z" || continue
+    [[ $t =~ ^[0-9]+$ ]] || continue
+    [ "$t" -gt 1000 ] && t=$((t / 1000))
+    if [ "$t" -ge 15 ] && [ "$t" -le 110 ]; then c="$t"; break; fi
+  done
+  if [ -n "$c" ]; then
+    RET="${c}°C"
+  else
+    batt_json
+    t=""
+    [ -n "$BJSON" ] && t="$(jq -r '.temperature // empty' <<<"$BJSON" 2>/dev/null)"
+    [ -z "$t" ] && return
+    c="${t%%.*}"
+    RET="${t}°C (battery)"
+  fi
+  if [ "$c" -ge 45 ]; then CL=bad; elif [ "$c" -ge 38 ]; then CL=warn; else CL=good; fi
+}
+
+mod_load() {
+  local a b c l=""
+  if [ -r /proc/loadavg ]; then
+    read -r a b c _ 2>/dev/null < /proc/loadavg && l="$a $b $c"
+  fi
+  if [ -z "$l" ]; then
+    l="$(uptime 2>/dev/null | sed -n 's/.*load average[s]*: *//p' | tr -d ',')"
+  fi
+  RET="$l"
+}
+
+mod_procs() {
+  local n
+  n="$(ps -e 2>/dev/null | wc -l)"; n="${n// /}"
+  if [ "${n:-0}" -le 1 ]; then n="$(ps -A 2>/dev/null | wc -l)"; n="${n// /}"; fi
+  [ "${n:-0}" -gt 1 ] && RET="$((n - 1))"
+}
+
+mod_memory() {
+  local mt ma mu
+  [ -r /proc/meminfo ] || return
+  mt="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+  ma="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+  if [ -n "$mt" ] && [ -n "$ma" ] && [ "$mt" -gt 0 ]; then
+    mu=$((mt - ma))
+    PCT=$((mu * 100 / mt))
+    RET="$((mu / 1024))MiB / $((mt / 1024))MiB"
+  fi
+}
+
+mod_swap() {
+  local st sf su
+  [ -r /proc/meminfo ] || return
+  st="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
+  sf="$(awk '/^SwapFree:/ {print $2}' /proc/meminfo)"
+  if [ -n "$st" ] && [ "$st" -gt 0 ] && [ -n "$sf" ]; then
+    su=$((st - sf))
+    PCT=$((su * 100 / st))
+    RET="$((su / 1024))MiB / $((st / 1024))MiB"
+  fi
+}
+
+mod_storage() {
+  local dsz dused dpct
+  has df || return
+  read -r _ dsz dused _ dpct _ < <(df -h "$HOME" 2>/dev/null | awk 'NR==2')
+  if [ -n "$dsz" ] && [ -n "$dpct" ]; then
+    PCT="${dpct%\%}"
+    RET="$dused / $dsz"
+  fi
+}
+
+mod_battery() {
+  local pc="" st=""
+  batt_json
+  if [ -n "$BJSON" ]; then
+    pc="$(jq -r '.percentage // empty' <<<"$BJSON" 2>/dev/null)"
+    st="$(jq -r '.status // empty' <<<"$BJSON" 2>/dev/null)"
+  fi
+  if [ -z "$pc" ] && [ -r /sys/class/power_supply/battery/capacity ]; then
+    read -r pc 2>/dev/null < /sys/class/power_supply/battery/capacity
+    read -r st 2>/dev/null < /sys/class/power_supply/battery/status
+  fi
+  [[ $pc =~ ^[0-9]+$ ]] || return
+  st="${st,,}"; st="${st//_/ }"
+  RET="${pc}%${st:+ ($st)}"
+  if [ "$pc" -le 15 ]; then CL=bad; elif [ "$pc" -le 30 ]; then CL=warn; else CL=good; fi
+}
+
+mod_wifi() {
+  local j ssid rssi
+  has termux-wifi-connectioninfo && has jq || return
+  j="$(tmo termux-wifi-connectioninfo 2>/dev/null)"
+  [ -n "$j" ] || return
+  ssid="$(jq -r '.ssid // empty' <<<"$j" 2>/dev/null)"; ssid="${ssid//\"/}"
+  rssi="$(jq -r '.rssi // empty' <<<"$j" 2>/dev/null)"
+  [ -n "$ssid" ] && RET="$ssid${rssi:+ ($rssi dBm)}"
+}
+
+mod_ip() {
+  if has ip; then
+    RET="$(ip -4 addr show 2>/dev/null | awk '/inet / && !/127\.0\.0\.1/ {sub(/\/.*/,"",$2); print $2; exit}')"
+  elif has ifconfig; then
+    RET="$(ifconfig 2>/dev/null | awk '/inet / && !/127\.0\.0\.1/ {print $2; exit}')"
+  fi
+}
+
+mod_pubip() {
+  has curl || return
+  local ip
+  ip="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null)"
+  [[ $ip =~ ^[0-9a-fA-F:.]+$ ]] && RET="$ip"
+  return 0
+}
+
+mod_dev() {
+  local t cmd name v s out=() o
+  for t in python3:python python:python node:node git:git clang:clang go:go rustc:rust; do
+    cmd="${t%%:*}"; name="${t##*:}"
+    has "$cmd" || continue
+    [[ " ${out[*]} " == *" $name "* ]] && continue
+    case "$cmd" in
+      node) v="$(node -v 2>&1)" ;;
+      go) v="$(go version 2>&1)" ;;
+      *) v="$("$cmd" --version 2>&1 | head -1)" ;;
+    esac
+    s="$(ver "$v")"
+    [ -n "$s" ] && out+=("$name $s")
+  done
+  for o in "${out[@]}"; do RET+="${RET:+ · }$o"; done
+}
+
+mod_locale() { RET="${LC_ALL:-${LANG:-}}"; }
+mod_date() { RET="$(date '+%a %d %b %Y, %H:%M' 2>/dev/null)"; }
+
+label_of() {
+  case "$1" in
+    device) LBL="Device" ;; os) LBL="OS" ;; kernel) LBL="Kernel" ;; uptime) LBL="Uptime" ;;
+    packages) LBL="Packages" ;; shell) LBL="Shell" ;; terminal) LBL="Terminal" ;;
+    cpu) LBL="CPU" ;; temp) LBL="Temp" ;; load) LBL="Load" ;; procs) LBL="Procs" ;;
+    memory) LBL="Memory" ;; swap) LBL="Swap" ;; storage) LBL="Storage" ;;
+    battery) LBL="Battery" ;; wifi) LBL="WiFi" ;; ip) LBL="Local IP" ;;
+    pubip) LBL="Public IP" ;; dev) LBL="Dev" ;; locale) LBL="Locale" ;; date) LBL="Date" ;;
+    *) local v="LBL_$1"; LBL="${!v:-$1}" ;;
+  esac
+}
+
+# ── gather: cache + parallel execution ────────────────────────
+cache_ttl() { # sets TTL (0 = never cache)
+  case "$1" in
+    packages) TTL=600 ;; dev) TTL=3600 ;; pubip) TTL=300 ;; wifi) TTL=15 ;; *) TTL=0 ;;
+  esac
+}
+
+run_cached() { # run_cached NAME → RET PCT CL
+  local m="$1" f
+  RET=""; PCT=""; CL=""
+  cache_ttl "$m"
+  f="$CACHE_DIR/$m"
+  if [ "$USE_CACHE" = 1 ] && [ "$TTL" -gt 0 ] && fresh "$f" "$TTL"; then
+    { IFS= read -r RET; IFS= read -r PCT; IFS= read -r CL; } < "$f"
+    return 0
+  fi
+  "mod_$m"
+  if [ "$USE_CACHE" = 1 ] && [ "$TTL" -gt 0 ] && [ -n "$RET" ]; then
+    mkdir -p "$CACHE_DIR" 2>/dev/null \
+      && printf '%s\n%s\n%s\n' "$RET" "$PCT" "$CL" > "$f.$BASHPID" 2>/dev/null \
+      && mv -f "$f.$BASHPID" "$f"
+  fi
+  return 0
+}
+
+gather() {
+  K=(); V=(); PS=(); CS=()
+  BJSON=""; BJSON_LOADED=0
+  local m i n par=0 c ord=() r_ret=() r_pct=() r_cl=() bg=()
+  for m in $MODULES; do
+    case " $HIDE " in *" $m "*) continue ;; esac
+    ord+=("$m")
+  done
+  n=${#ord[@]}
+  [ "$PARALLEL" = 1 ] && [ -n "$TMPD" ] && par=1
+
+  if [ "$par" = 1 ]; then
+    for m in "${ord[@]}"; do
+      case " $SLOW_MODULES " in
+        *" $m "*) ( run_cached "$m"; printf '%s\n%s\n%s\n' "$RET" "$PCT" "$CL" > "$TMPD/$m" ) & ;;
+      esac
+    done
+  fi
+
+  for ((i = 0; i < n; i++)); do
+    m="${ord[i]}"
+    if [ "$par" = 1 ] && [[ " $SLOW_MODULES " == *" $m "* ]]; then bg[i]=1; continue; fi
+    run_cached "$m"
+    r_ret[i]="$RET"; r_pct[i]="$PCT"; r_cl[i]="$CL"
+  done
+  wait
+
+  for ((i = 0; i < n; i++)); do
+    m="${ord[i]}"
+    if [ "${bg[i]}" = 1 ] && [ -r "$TMPD/$m" ]; then
+      { IFS= read -r 'r_ret[i]'; IFS= read -r 'r_pct[i]'; IFS= read -r 'r_cl[i]'; } < "$TMPD/$m"
+      rm -f "$TMPD/$m"
+    fi
+    [ -n "${r_ret[i]}" ] || continue
+    case "${r_cl[i]}" in good) c="$GR" ;; warn) c="$YE" ;; bad) c="$RD" ;; *) c="" ;; esac
+    K+=("$m"); V+=("${r_ret[i]}"); PS+=("${r_pct[i]}"); CS+=("$c")
+  done
+
+  if [ "$WATCH" -gt 0 ]; then
+    for i in "${!K[@]}"; do
+      if [ "${K[i]}" = memory ] && [ -n "${PS[i]}" ]; then
+        HIST_MEM+=("${PS[i]}")
+        [ ${#HIST_MEM[@]} -gt 20 ] && HIST_MEM=("${HIST_MEM[@]:1}")
+      fi
+    done
+  fi
+}
+
+# ── health check ──────────────────────────────────────────────
+run_check() {
+  local i t pc warns=() w msg
+  gather
+  for i in "${!K[@]}"; do
+    case "${K[i]}" in
+      memory)  [ "${PS[i]}" -ge "$WARN_MEM" ] && warns+=("memory at ${PS[i]}% (limit $WARN_MEM%)") ;;
+      storage) [ "${PS[i]}" -ge "$WARN_STORAGE" ] && warns+=("storage at ${PS[i]}% (limit $WARN_STORAGE%)") ;;
+      battery)
+        pc="${V[i]%%\%*}"
+        if [ "$pc" -le "$WARN_BATTERY" ] && [[ ${V[i]} != *"(charging)"* && ${V[i]} != *"(full)"* ]]; then
+          warns+=("battery low: ${V[i]}")
+        fi ;;
+      temp)
+        t="${V[i]%%°*}"; t="${t%%.*}"
+        [ "$t" -ge "$WARN_TEMP" ] && warns+=("temperature ${V[i]} (limit ${WARN_TEMP}°C)") ;;
+    esac
+  done
+  if [ ${#warns[@]} -eq 0 ]; then
+    echo "${GR}OK${R} — memory, storage, battery and temperature look healthy"
+    exit 0
+  fi
+  msg=""
+  for w in "${warns[@]}"; do
+    echo "${RD}WARN${R}: $w"
+    msg+="${msg:+; }$w"
+  done
+  if [ "$NOTIFY" = 1 ]; then
+    if has termux-notification; then
+      termux-notification --id termfetch-check --title "termfetch warning" --content "$msg" 2>/dev/null
+    else
+      echo "(--notify needs termux-api: pkg install termux-api)" >&2
+    fi
+  fi
+  exit 1
+}
+
+# ── renderers ─────────────────────────────────────────────────
+term_cols() {
+  local c
+  c="$(tput cols 2>/dev/null)"
+  [[ $c =~ ^[0-9]+$ ]] || c="${COLUMNS:-80}"
+  echo "$c"
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/ }"; s="${s//$'\t'/ }"
+  printf '%s' "$s"
+}
+
+render_json() {
+  local i
+  printf '{\n  "termfetch": "%s",\n  "user": "%s",\n  "host": "%s"' \
+    "$VERSION" "$(json_escape "$USER_NAME")" "$(json_escape "$HOST_NAME")"
+  for i in "${!K[@]}"; do
+    printf ',\n  "%s": "%s"' "${K[i]}" "$(json_escape "${V[i]}")"
+    [ -n "${PS[i]}" ] && printf ',\n  "%s_percent": %s' "${K[i]}" "${PS[i]}"
+  done
+  printf '\n}\n'
+}
+
+render_env() {
+  local i key
+  printf 'TF_USER=%q\nTF_HOST=%q\n' "$USER_NAME" "$HOST_NAME"
+  for i in "${!K[@]}"; do
+    key="${K[i]^^}"
+    printf 'TF_%s=%q\n' "$key" "${V[i]}"
+    [ -n "${PS[i]}" ] && printf 'TF_%s_PERCENT=%s\n' "$key" "${PS[i]}"
+  done
+}
+
+render_oneline() {
+  local i out p parts=()
+  for i in "${!K[@]}"; do
+    case "${K[i]}" in
+      os) parts+=("${V[i]}") ;;
+      uptime) parts+=("up ${V[i]}") ;;
+      memory) parts+=("RAM ${PS[i]}%") ;;
+      battery) parts+=("${CS[i]}${V[i]}${R}") ;;
+    esac
+  done
+  out="${C}${B}${USER_NAME}@${HOST_NAME}${R}"
+  for p in "${parts[@]}"; do out+=" ${D}·${R} $p"; done
+  printf '%s\n' "$out"
+}
+
+render_normal() {
+  local cols i lw=0 layout sidew=0 avail v line sep rows nl pad l
+  cols="$(term_cols)"
+
+  for i in "${!K[@]}"; do
+    label_of "${K[i]}"
+    [ ${#LBL} -gt $lw ] && lw=${#LBL}
+  done
+
+  layout="$LAYOUT"
+  if [ "$SHOW_LOGO" = 1 ]; then
+    if [ "$layout" = auto ]; then
+      if [ "$cols" -ge $(( LOGO_W + 2 + lw + 24 )) ]; then layout=side; else layout=stack; fi
+    fi
+    [ "$layout" = side ] && sidew=$(( LOGO_W + 2 ))
+  fi
+
+  INFO=("${C}${B}${USER_NAME}${R}@${C}${B}${HOST_NAME}${R}")
+  sep=""
+  for ((i = 0; i < ${#USER_NAME} + ${#HOST_NAME} + 1; i++)); do sep+="─"; done
+  INFO+=("${D}${sep}${R}")
+
+  for i in "${!K[@]}"; do
+    label_of "${K[i]}"
+    v="${V[i]}"
+    avail=$(( cols - sidew - lw - 1 ))
+    [ -n "${PS[i]}" ] && avail=$(( avail - 14 ))
+    [ "${K[i]}" = memory ] && [ "$WATCH" -gt 0 ] && avail=$(( avail - 22 ))
+    if [ "$avail" -gt 8 ] && [ ${#v} -gt "$avail" ]; then v="${v:0:avail-1}…"; fi
+    line="${C}${B}$(printf '%-*s' "$lw" "$LBL")${R} ${CS[i]}${v}${R}"
+    if [ -n "${PS[i]}" ]; then
+      make_bar "${PS[i]}" 8
+      line+="  ${BARSTR} ${PS[i]}%"
+    fi
+    if [ "${K[i]}" = memory ] && [ "$WATCH" -gt 0 ] && [ ${#HIST_MEM[@]} -gt 1 ]; then
+      spark_str
+      line+="  ${D}${SPARKSTR}${R}"
+    fi
+    INFO+=("$line")
+  done
+
+  if [ "$PALETTE" = 1 ] && [ "$USE_COLOR" = 1 ]; then
+    local p1="" p2="" n
+    for n in 0 1 2 3 4 5 6 7; do p1+=$'\e[4'"${n}"'m   '; p2+=$'\e[10'"${n}"'m   '; done
+    INFO+=("" "${p1}${R}" "${p2}${R}")
+  fi
+
+  echo
+  if [ "$SHOW_LOGO" = 1 ]; then
+    nl=${#LOGO[@]}
+    if [ "$layout" = side ]; then
+      rows=${#INFO[@]}
+      [ "$nl" -gt "$rows" ] && rows=$nl
+      for ((i = 0; i < rows; i++)); do
+        l="${LOGO[i]}"
+        colorize_logo_line "$i" "$nl" "$l"
+        pad=$(( LOGO_W - ${#l} ))
+        printf '%s%*s  %s\n' "$LOUT" "$pad" '' "${INFO[i]}"
+      done
+    else
+      for ((i = 0; i < nl; i++)); do
+        colorize_logo_line "$i" "$nl" "${LOGO[i]}"
+        printf '%s\n' "$LOUT"
+      done
+      echo
+      for line in "${INFO[@]}"; do printf '%s\n' "$line"; done
+    fi
+  else
+    for line in "${INFO[@]}"; do printf '%s\n' "$line"; done
+  fi
+  echo
+}
+
+render() {
+  gather
+  if [ "$JSON" = 1 ]; then render_json
+  elif [ "$ENVOUT" = 1 ]; then render_env
+  elif [ "$ONELINE" = 1 ]; then render_oneline
+  else render_normal; fi
+}
+
+now_ms() {
+  if [ -n "$EPOCHREALTIME" ]; then
+    local t="${EPOCHREALTIME/[.,]/}"
+    echo $(( t / 1000 ))
+  else
+    echo $(( $(date +%s) * 1000 ))
+  fi
+}
+
+# ── main ──────────────────────────────────────────────────────
+main() {
+  local a
+  for a in "$@"; do [ "$a" = "--no-plugins" ] && USE_PLUGINS=0; done
+  load_config
+  load_plugins
+  parse_args "$@"
+  [ "$ONELINE" = 1 ] && MODULES="os uptime memory battery"
+  [ "$CHECK" = 1 ] && { MODULES="memory storage battery temp"; HIDE=""; }
+  validate
+  setup_colors
+  load_props
+  [ -n "$GRADIENT" ] && set_gradient "$GRADIENT"
+
+  USER_NAME="${USER:-$(id -un 2>/dev/null)}"
+  getp net.hostname; HOST_NAME="$PV"
+  [ -z "$HOST_NAME" ] && HOST_NAME="$(hostname 2>/dev/null)"
+  [ -z "$HOST_NAME" ] && HOST_NAME="localhost"
+
+  if [ "$PARALLEL" = 1 ]; then
+    TMPD="$(mktemp -d 2>/dev/null)" || { TMPD=""; PARALLEL=0; }
+  fi
+  trap 'exit 130' INT TERM
+  trap cleanup EXIT
+
+  [ "$CHECK" = 1 ] && run_check
+
+  LOGO=(); LOGO_COLOR=""; LOGO_W=0
+  if [ "$SHOW_LOGO" = 1 ] && [ "$JSON" = 0 ] && [ "$ENVOUT" = 0 ] && [ "$ONELINE" = 0 ]; then
+    if [ -n "$LOGO_FILE" ]; then load_logo_file; else pick_logo "$LOGO_NAME"; fi
+    local l
+    for l in "${LOGO[@]}"; do [ ${#l} -gt $LOGO_W ] && LOGO_W=${#l}; done
+  fi
+  set_accent
+
+  if [ "$WATCH" -gt 0 ]; then
+    local key=""
+    printf '\e[?25l'
+    while :; do
+      printf '\e[H\e[2J'
+      render
+      printf '%s\n' "${D}refreshing every ${WATCH}s · press q to quit${R}"
+      if [ -t 0 ]; then
+        key=""
+        if read -rsn1 -t "$WATCH" key && [[ $key == [qQ] ]]; then break; fi
+      else
+        sleep "$WATCH"
+      fi
+    done
+    exit 0
+  fi
+
+  local t0 t1
+  t0="$(now_ms)"
+  render
+  if [ "$TIMING" = 1 ]; then
+    t1="$(now_ms)"
+    echo "rendered in $(( t1 - t0 )) ms" >&2
+  fi
+}
+
+main "$@"
+exit $?
