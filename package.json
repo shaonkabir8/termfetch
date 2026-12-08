@@ -1,0 +1,65 @@
+{
+  "name": "termfetch",
+  "version": "1.0.0",
+  "description": "Animated truecolor system-info fetcher for Termux and Linux — neofetch, fastfetch, btop and screenfetch combined in one dependency-free bash script",
+  "keywords": [
+    "termux",
+    "neofetch",
+    "fastfetch",
+    "system-info",
+    "fetch",
+    "android",
+    "linux",
+    "terminal",
+    "cli",
+    "bash",
+    "screenfetch",
+    "pfetch",
+    "system-information",
+    "ascii-art",
+    "truecolor",
+    "gradient",
+    "btop",
+    "system-monitor",
+    "phone",
+    "sysinfo"
+  ],
+  "homepage": "https://github.com/shaonkabir8/termfetch#readme",
+  "bugs": {
+    "url": "https://github.com/shaonkabir8/termfetch/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shaonkabir8/termfetch.git"
+  },
+  "license": "MIT",
+  "author": {
+    "name": "Shaon Kabir",
+    "email": "shaonkabir98@gmail.com",
+    "url": "https://github.com/shaonkabir8"
+  },
+  "bin": {
+    "termfetch": "bin/termfetch.js"
+  },
+  "files": [
+    "bin/termfetch.js",
+    "termfetch",
+    "scripts/check-platform.js",
+    "LICENSE"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/check-platform.js",
+    "prepublishOnly": "node scripts/check-platform.js --self-check"
+  },
+  "engines": {
+    "node": ">=14.0.0"
+  },
+  "os": [
+    "linux",
+    "darwin",
+    "android"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
