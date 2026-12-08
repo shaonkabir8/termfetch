@@ -1,0 +1,16 @@
+# Everything not in package.json "files" is excluded by default.
+# This file makes the exclusions explicit and documents intent.
+.github/
+tests/
+termux-pkg/
+docs/
+CHANGELOG.md
+CONTRIBUTING.md
+CODE_OF_CONDUCT.md
+SECURITY.md
+RELEASE_NOTES*.md
+install.sh
+.gitignore
+.gitattributes
+*.zip
+*.tar.gz
