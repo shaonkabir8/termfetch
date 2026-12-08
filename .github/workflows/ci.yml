@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ── job 1: bash syntax ───────────────────────────────────────
+  syntax:
+    name: Bash syntax check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash -n
+        run: bash -n termfetch && bash -n install.sh
+
+  # ── job 2: shellcheck ────────────────────────────────────────
+  lint:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get install -y shellcheck
+      - name: shellcheck
+        run: shellcheck -S warning termfetch install.sh
+
+  # ── job 3: smoke tests ───────────────────────────────────────
+  smoke:
+    name: Smoke tests (32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make executable
+        run: chmod +x termfetch tests/smoke.sh
+      - name: Run smoke tests
+        run: bash tests/smoke.sh ./termfetch
+
+  # ── job 4: npm package validation ────────────────────────────
+  npm-validate:
+    name: npm package validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Validate package.json
+        run: node -e "require('./package.json')"
+      - name: prepublishOnly self-check
+        run: node scripts/check-platform.js --self-check
+      - name: npm pack dry-run
+        run: npm pack --dry-run
+
+  # ── job 5: release (tags only) ───────────────────────────────
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [syntax, lint, smoke, npm-validate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract version and validate tag matches script
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          SCRIPT_VER="$(grep -m1 '^VERSION=' termfetch | cut -d'"' -f2)"
+          if [ "$TAG" != "$SCRIPT_VER" ]; then
+            echo "ERROR: tag $TAG does not match VERSION=$SCRIPT_VER in script"
+            exit 1
+          fi
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Compute SHA256 of release tarball
+        id: sha
+        run: |
+          SHA="$(curl -fsSL \
+            https://github.com/${{ github.repository }}/archive/refs/tags/${{ github.ref_name }}.tar.gz \
+            | sha256sum | cut -d' ' -f1)"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Tarball SHA256: $SHA"
+
+      - name: Extract CHANGELOG section
+        id: notes
+        run: |
+          V="${{ steps.ver.outputs.version }}"
+          awk "/^## \[$V\]/{found=1; next} found && /^## /{exit} found{print}" \
+            CHANGELOG.md > notes.txt
+          echo "Release notes:"
+          cat notes.txt
+          printf 'notes<<EOF\n' >> "$GITHUB_OUTPUT"
+          cat notes.txt >> "$GITHUB_OUTPUT"
+          printf 'EOF\n' >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "termfetch v${{ steps.ver.outputs.version }}"
+          body: |
+            ${{ steps.notes.outputs.notes }}
+
+            ---
+            **Termux pkg SHA256 (for termux-pkg/build.sh):**
+            ```
+            ${{ steps.sha.outputs.sha256 }}
+            ```
+          files: |
+            termfetch
+            install.sh
+
+  # ── job 6: npm publish (tags only) ───────────────────────────
+  npm-publish:
+    name: npm publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+      - name: Publish to npm
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
