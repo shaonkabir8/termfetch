@@ -1,5 +1,5 @@
 {
-  "name": "termfetch",
+  "name": "@shaonkabir8/termfetch",
   "version": "1.0.0",
   "description": "Animated truecolor system-info fetcher for Termux and Linux — neofetch, fastfetch, btop and screenfetch combined in one dependency-free bash script",
   "keywords": [

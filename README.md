@@ -7,8 +7,8 @@
 *Combines neofetch · fastfetch · btop · screenfetch · pfetch in one dependency-free bash script.*
 
 [![Version](https://img.shields.io/github/v/release/shaonkabir8/termfetch?label=version&color=brightgreen)](https://github.com/shaonkabir8/termfetch/releases)
-[![npm](https://img.shields.io/npm/v/termfetch?color=red&logo=npm)](https://www.npmjs.com/package/termfetch)
-[![npm downloads](https://img.shields.io/npm/dm/termfetch?color=red&logo=npm)](https://www.npmjs.com/package/termfetch)
+[![npm](https://img.shields.io/npm/v/@shaonkabir8/termfetch?color=red&logo=npm)](https://www.npmjs.com/package/@shaonkabir8/termfetch)
+[![npm downloads](https://img.shields.io/npm/dm/@shaonkabir8/termfetch?color=red&logo=npm)](https://www.npmjs.com/package/@shaonkabir8/termfetch)
 [![CI](https://github.com/shaonkabir8/termfetch/actions/workflows/ci.yml/badge.svg)](https://github.com/shaonkabir8/termfetch/actions)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Shell: Bash](https://img.shields.io/badge/shell-bash-lightgrey?logo=gnubash)](https://www.gnu.org/software/bash/)
@@ -124,12 +124,14 @@ curl -fsSL https://raw.githubusercontent.com/shaonkabir8/termfetch/main/install.
 
 ```bash
 # Global install — adds `termfetch` to your PATH
-npm install -g termfetch
+npm install -g @shaonkabir8/termfetch
 
 # Run once without installing
-npx termfetch
+npx @shaonkabir8/termfetch
 ```
 
+> The package lives under the `@shaonkabir8` scope because the unscoped `termfetch` name on npm belongs to an unrelated project. The command it installs is still `termfetch`.
+>
 > Windows is not supported — termfetch is a Bash script. Use [WSL](https://docs.microsoft.com/en-us/windows/wsl/install) on Windows.
 
 ### Manual install
@@ -446,7 +448,7 @@ While running in watch mode, the memory module displays a **sparkline** (▁▂�
 The npm package **bundles the `termfetch` Bash script directly** — no network requests at install time, no postinstall downloads. A thin Node.js shim (`bin/termfetch.js`) locates `bash` on your system (including Termux's path at `/data/data/com.termux/files/usr/bin/bash`) and executes the bundled script, passing all arguments through unchanged.
 
 ```
-npm install -g termfetch
+npm install -g @shaonkabir8/termfetch
         │
         └── installs
               ├── termfetch          ← the actual bash script (41 KB)
@@ -455,7 +457,7 @@ npm install -g termfetch
                       └── spawnSync("bash", ["termfetch", ...args])
 ```
 
-This means `npx termfetch` works **offline** after the first download, and the script itself has zero Node.js dependencies at runtime.
+This means `npx @shaonkabir8/termfetch` works **offline** after the first download, and the script itself has zero Node.js dependencies at runtime.
 
 ---
 
