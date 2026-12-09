@@ -21,7 +21,7 @@ const script = path.join(__dirname, '..', 'termfetch');
 
 if (!fs.existsSync(script)) {
   console.error('termfetch: bundled script not found at ' + script);
-  console.error('Try reinstalling: npm install -g termfetch');
+  console.error('Try reinstalling: npm install -g @shaonkabir8/termfetch');
   process.exit(1);
 }
 
